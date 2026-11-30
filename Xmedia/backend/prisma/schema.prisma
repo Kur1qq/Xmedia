@@ -597,6 +597,7 @@ model BundleService {
   includedServices Json?    // Array of strings indicating what services are included
   amenities        Json?    // Array of strings for "advantages" (давуу тал)
   isActive         Boolean  @default(true) @map("is_active")
+  sortOrder        Int      @default(0) @map("sort_order")
   createdAt        DateTime @default(now()) @map("created_at") @db.Timestamp(0)
   updatedAt        DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
 

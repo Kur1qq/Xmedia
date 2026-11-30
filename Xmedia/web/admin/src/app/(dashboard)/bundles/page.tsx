@@ -21,6 +21,7 @@ export default function BundlesPage() {
         price: "",
         image: "",
         isActive: true,
+        sortOrder: "0",
         includedServices: [] as string[],
         amenities: [] as string[],
         equipmentIds: [] as number[],
@@ -84,6 +85,7 @@ export default function BundlesPage() {
             price: bundle?.price?.toString() || "",
             image: bundle?.image || "",
             isActive: bundle?.isActive ?? true,
+            sortOrder: bundle?.sortOrder?.toString() || "0",
             includedServices: Array.isArray(bundle?.includedServices) ? bundle.includedServices : [],
             amenities: Array.isArray(bundle?.amenities) ? bundle.amenities : [],
             equipmentIds: bundle?.equipments?.map((e: any) => e.equipmentId) || [],
@@ -108,6 +110,7 @@ export default function BundlesPage() {
                 price: parseFloat(formData.price),
                 image: formData.image || undefined,
                 isActive: formData.isActive,
+                sortOrder: formData.sortOrder ? parseInt(formData.sortOrder) : 0,
                 includedServices: formData.includedServices,
                 amenities: formData.amenities,
                 equipments: formData.equipmentIds.map(id => ({ equipmentId: id })),
@@ -235,15 +238,16 @@ export default function BundlesPage() {
                             <th className="px-4 py-4 font-medium border-b">Нэр</th>
                             <th className="px-4 py-4 font-medium border-b">Үнэ</th>
                             <th className="px-4 py-4 font-medium border-b">Багтсан зүйлс</th>
+                            <th className="px-4 py-4 font-medium border-b w-[80px]">Дараалал</th>
                             <th className="px-4 py-4 font-medium border-b w-[90px]">Төлөв</th>
                             <th className="px-4 py-4 font-medium border-b text-right">Үйлдэл</th>
                         </tr>
                     </thead>
                     <tbody className="divide-y divide-border/50">
                         {loading ? (
-                            <tr><td colSpan={6} className="px-6 py-8 text-center text-muted-foreground">Уншиж байна...</td></tr>
+                            <tr><td colSpan={7} className="px-6 py-8 text-center text-muted-foreground">Уншиж байна...</td></tr>
                         ) : bundles.length === 0 ? (
-                            <tr><td colSpan={6} className="px-6 py-8 text-center text-muted-foreground">Бүртгэл алга байна.</td></tr>
+                            <tr><td colSpan={7} className="px-6 py-8 text-center text-muted-foreground">Бүртгэл алга байна.</td></tr>
                         ) : (
                             bundles.map((b) => (
                                 <tr key={b.id} className="hover:bg-muted/30">
@@ -266,6 +270,7 @@ export default function BundlesPage() {
                                     <td className="px-4 py-3 text-muted-foreground text-xs">
                                         {(b.includedServices?.length || 0)} үйлчилгээ, {(b.amenities?.length || 0)} онцлог
                                     </td>
+                                    <td className="px-4 py-3">{b.sortOrder}</td>
                                     <td className="px-4 py-3">
                                         <span className={`px-2 py-0.5 text-xs rounded-full ${b.isActive ? 'bg-green-500/10 text-green-500' : 'bg-red-500/10 text-red-500'}`}>
                                             {b.isActive ? 'Идэвхтэй' : 'Идэвхгүй'}
@@ -381,10 +386,16 @@ export default function BundlesPage() {
                                     )}
                                 </div>
 
-                                <label className="flex items-center gap-2 text-xs text-gray-300">
-                                    <input type="checkbox" className="accent-primary" checked={formData.isActive} onChange={e => setFormData({ ...formData, isActive: e.target.checked })} />
-                                    Идэвхтэй харагдах
-                                </label>
+                                <div className="grid grid-cols-2 gap-4 items-end">
+                                    <div className="space-y-1">
+                                        <label className="text-xs text-gray-400 block">Дараалал (Order)</label>
+                                        <input type="number" value={formData.sortOrder} onChange={e => setFormData({ ...formData, sortOrder: e.target.value })} className="w-full bg-black/20 border border-white/5 rounded-md px-3 py-2 text-sm text-white focus:outline-none focus:border-primary transition-colors" />
+                                    </div>
+                                    <label className="flex items-center gap-2 text-xs text-gray-300 pb-2.5">
+                                        <input type="checkbox" className="accent-primary" checked={formData.isActive} onChange={e => setFormData({ ...formData, isActive: e.target.checked })} />
+                                        Идэвхтэй харагдах
+                                    </label>
+                                </div>
                             </form>
                         </div>
                         <div className="p-4 border-t border-white/5 flex justify-end gap-3 mt-auto bg-black/20">

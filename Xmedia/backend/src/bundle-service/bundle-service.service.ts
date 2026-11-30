@@ -7,6 +7,7 @@ export class BundleServiceService {
 
     async findAll() {
         return this.prisma.bundleService.findMany({
+            orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
             include: {
                 equipments: {
                     include: {
@@ -37,7 +38,7 @@ export class BundleServiceService {
     }
 
     async create(data: any) {
-        const { name, description, price, image, includedServices, amenities, equipments, isActive } = data;
+        const { name, description, price, image, includedServices, amenities, equipments, isActive, sortOrder } = data;
 
         return this.prisma.bundleService.create({
             data: {
@@ -48,6 +49,7 @@ export class BundleServiceService {
                 includedServices: includedServices || [],
                 amenities: amenities || [],
                 isActive: isActive === undefined ? true : isActive,
+                sortOrder: sortOrder !== undefined ? parseInt(sortOrder, 10) : 0,
                 equipments: {
                     create: equipments?.map((eq: any) => ({
                         equipmentId: eq.equipmentId,
@@ -60,7 +62,7 @@ export class BundleServiceService {
     }
 
     async update(id: number, data: any) {
-        const { name, description, price, image, includedServices, amenities, equipments, isActive } = data;
+        const { name, description, price, image, includedServices, amenities, equipments, isActive, sortOrder } = data;
 
         // Check existence
         await this.findOne(id);
@@ -76,6 +78,7 @@ export class BundleServiceService {
                 includedServices: includedServices,
                 amenities: amenities,
                 isActive: isActive,
+                sortOrder: sortOrder !== undefined ? parseInt(sortOrder, 10) : undefined,
             },
         });
 
