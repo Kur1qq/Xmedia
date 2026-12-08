@@ -451,6 +451,7 @@ model BookingItem {
 
   // Бүх үйлчилгээ болон студид өдөр сонгох шаардлагатай
   bookingDate String   @map("booking_date") @db.VarChar(10)
+  bookingEndDate String? @map("booking_end_date") @db.VarChar(10)
 
   // Цаг: Студи, Шууд дамжуулалт, Зураглаачид шаардлагатай; Эдитэд биш.
   startTime String?   @map("start_time") @db.VarChar(8)

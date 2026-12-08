@@ -1,13 +1,24 @@
-import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../prisma.service';
 import { BundleServiceService } from '../bundle-service/bundle-service.service';
-import { BookingStatus, ItemType, PaymentStatus } from '@prisma/client';
+import { BookingItem, BookingStatus, ItemType, PaymentStatus, Prisma } from '@prisma/client';
 import { BylPaymentService } from './byl-payment.service';
 import { MailService } from './mail.service';
 import { InvoiceService } from './invoice.service';
 import { AdminNotificationService } from '../admin/admin-notification.service';
-import { toMinutes, minutesToTime, normalizeTime, durationMinutes, shiftDate } from './time.util';
+import { toMinutes, minutesToTime, normalizeTime, shiftDate, bookingSpan, overlaps } from './time.util';
+
+type StudioSchedule = {
+    studioId: number;
+    bookingDate: string;
+    bookingEndDate?: string | null;
+    startTime: string;
+    endTime: string;
+};
+
+const ACTIVE_STUDIO_STATUSES: BookingStatus[] = ['PENDING', 'CONFIRMED'];
+const CLOCK_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/;
 
 @Injectable()
 export class BookingsService {
@@ -19,6 +30,124 @@ export class BookingsService {
         private invoiceService: InvoiceService,
         private adminNotificationService: AdminNotificationService,
     ) { }
+
+    private checkBookingDate(date: unknown): asserts date is string {
+        if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+            const parsed = new Date(`${date}T00:00:00Z`);
+            if (Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date) return;
+        }
+        throw new BadRequestException('Захиалгын огноог зөв оруулна уу.');
+    }
+
+    private studioEndDate(date: string, endDate: unknown, serviceType: string): string | null {
+        if (endDate === undefined || endDate === null || endDate === '') return null;
+        if (serviceType !== 'STUDIO') {
+            throw new BadRequestException('Олон өдрийн захиалгыг зөвхөн студийн түрээсэнд бүртгэнэ.');
+        }
+        this.checkBookingDate(date);
+        this.checkBookingDate(endDate);
+        if (endDate <= date) throw new BadRequestException('Дуусах огноо эхлэх огнооноос хойш байх ёстой.');
+        return endDate;
+    }
+
+    private checkStudioTimes(start: string, end: string) {
+        if (!CLOCK_TIME.test(start) || !CLOCK_TIME.test(end)) {
+            throw new BadRequestException('Студийн эхлэх, дуусах цагийг зөв оруулна уу.');
+        }
+    }
+
+    private bookingHours(date: string, start: string, end: string, endDate?: string | null) {
+        const span = bookingSpan(date, start, end, endDate);
+        if (!(span.end > span.start)) throw new BadRequestException('Эхлэх ба дуусах цаг ижил байж болохгүй.');
+        return (span.end - span.start) / 60;
+    }
+
+    private studioItemsInWindow(studioId: number, from: string, through: string, includeUnpaid = false): Prisma.BookingItemWhereInput {
+        return {
+            itemType: 'STUDIO',
+            studioId,
+            startTime: { not: null },
+            endTime: { not: null },
+            OR: [
+                {
+                    bookingEndDate: null,
+                    bookingDate: { gte: shiftDate(from, -1), lte: through },
+                    booking: includeUnpaid
+                        ? { status: { in: ACTIVE_STUDIO_STATUSES } }
+                        : { status: 'CONFIRMED', paymentStatus: 'PAID' },
+                },
+                {
+                    bookingDate: { lte: through },
+                    bookingEndDate: { gte: from },
+                    booking: { status: { in: ACTIVE_STUDIO_STATUSES } },
+                },
+            ],
+        };
+    }
+
+    private async lockStudios(db: Prisma.TransactionClient, studioIds: number[]) {
+        // Always lock in the same order when a cart contains multiple studios.
+        for (const studioId of [...new Set(studioIds)].sort((a, b) => a - b)) {
+            const rows = await db.$queryRaw<{ id: number }[]>`SELECT id FROM studios WHERE id = ${studioId} FOR UPDATE`;
+            if (rows.length === 0) throw new NotFoundException('Студи олдсонгүй.');
+        }
+    }
+
+    private withStudioLocks<T>(studioIds: number[], run: (db: Prisma.TransactionClient) => Promise<T>) {
+        if (studioIds.length === 0) return run(this.prisma);
+        return this.prisma.$transaction(async db => {
+            await this.lockStudios(db, studioIds);
+            return run(db);
+        }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    }
+
+    private async findStudioConflict(db: Prisma.TransactionClient, schedule: StudioSchedule, excludeBookingId?: number) {
+        const { studioId, bookingDate, startTime, endTime, bookingEndDate } = schedule;
+        const span = bookingSpan(bookingDate, startTime, endTime, bookingEndDate);
+        const lastDate = new Date((span.end - 1) * 60000).toISOString().slice(0, 10);
+        const items = await db.bookingItem.findMany({
+            where: {
+                ...this.studioItemsInWindow(studioId, bookingDate, lastDate, Boolean(bookingEndDate)),
+                ...(excludeBookingId === undefined ? {} : { bookingId: { not: excludeBookingId } }),
+            },
+            select: { bookingId: true, bookingDate: true, bookingEndDate: true, startTime: true, endTime: true },
+        });
+        return items.find(item => item.startTime && item.endTime && overlaps(
+            span, bookingSpan(item.bookingDate, item.startTime, item.endTime, item.bookingEndDate),
+        ));
+    }
+
+    private async requireStudioAvailability(db: Prisma.TransactionClient, schedule: StudioSchedule, excludeBookingId?: number) {
+        if (await this.findStudioConflict(db, schedule, excludeBookingId)) {
+            throw new ConflictException('Сонгосон хугацаанд студи захиалгатай байна.');
+        }
+    }
+
+    private async hasStudioConflictOnReopen(db: Prisma.TransactionClient, booking: { id: number; status: BookingStatus; items: BookingItem[] }) {
+        if (ACTIVE_STUDIO_STATUSES.includes(booking.status)) return false;
+        const schedules = booking.items.filter((item): item is BookingItem & StudioSchedule =>
+            item.itemType === 'STUDIO' && item.studioId !== null && item.startTime !== null && item.endTime !== null,
+        );
+        for (const schedule of schedules) {
+            if (await this.findStudioConflict(db, schedule, booking.id)) return true;
+        }
+        return false;
+    }
+
+    private publicStudioSchedule(item: { serviceId: number; date: string; time: string; duration: number }): StudioSchedule {
+        const bookingDate = item.date?.slice(0, 10);
+        this.checkBookingDate(bookingDate);
+        const duration = Math.round(item.duration * 60);
+        if (!CLOCK_TIME.test(item.time) || !(duration > 0 && duration < 1440)) {
+            throw new BadRequestException('Студийн захиалгын цаг болон үргэлжлэх хугацааг зөв оруулна уу.');
+        }
+        return {
+            studioId: item.serviceId,
+            bookingDate,
+            startTime: normalizeTime(item.time),
+            endTime: minutesToTime(toMinutes(item.time) + duration),
+        };
+    }
 
     // Find all bookings (only PAID — for admin bookings section)
     async findAll() {
@@ -61,6 +190,7 @@ export class BookingsService {
                 where: {
                     status: 'PENDING',
                     paymentStatus: 'UNPAID',
+                    items: { none: { itemType: 'STUDIO', bookingEndDate: { not: null } } },
                     createdAt: {
                         lt: fourteenDaysAgo // Older than 14 days
                     }
@@ -135,6 +265,22 @@ export class BookingsService {
         });
     }
 
+    private async resolveGuestUser(db: Prisma.TransactionClient, dto: {
+        userId?: number; name: string; email?: string; phone: string;
+    }) {
+        let user = dto.userId ? await db.user.findUnique({ where: { id: dto.userId } }) : null;
+        if (!user && dto.email) user = await db.user.findFirst({ where: { email: dto.email } });
+        if (!user) user = await db.user.findFirst({ where: { phone: dto.phone } });
+        return user ?? db.user.create({
+            data: {
+                username: dto.name,
+                email: dto.email || `guest_${dto.phone}@xtudio.guest`,
+                phone: dto.phone,
+                passwordHash: 'GUEST',
+            },
+        });
+    }
+
     // Guest booking — no auth required, returns checkout URL
     async createGuestBooking(dto: {
         name: string;
@@ -156,30 +302,7 @@ export class BookingsService {
         buyerOrgAddress?: string;
         buyerOrgPhone?: string;
     }) {
-        // Find by explicit userId first
-        let user: any = null;
-        if (dto.userId) {
-            user = await this.prisma.user.findUnique({ where: { id: dto.userId } });
-        }
-
-        // Fallback to guest logic
-        if (!user && dto.email) {
-            user = await this.prisma.user.findFirst({ where: { email: dto.email } });
-        }
-        if (!user) {
-            user = await this.prisma.user.findFirst({ where: { phone: dto.phone } });
-        }
-        if (!user) {
-            user = await this.prisma.user.create({
-                data: {
-                    username: dto.name,
-                    email: dto.email || `guest_${dto.phone}@xtudio.guest`,
-                    phone: dto.phone,
-                    passwordHash: 'GUEST',
-                }
-            });
-        }
-
+        const studioSchedule = dto.serviceType === 'STUDIO' ? this.publicStudioSchedule(dto) : null;
         const bookingDate = dto.date.slice(0, 10);
         // Build startTime/endTime as plain strings to avoid timezone issues.
         // Шөнө дамнасан үед (ж: 20:00 + 6ц) 24 цагийн модулиар нормчилно → "02:00:00"
@@ -202,14 +325,18 @@ export class BookingsService {
         if (dto.serviceType === 'PHOTOGRAPHER_SERVICE') itemData.photographerServiceId = dto.serviceId;
         if (dto.serviceType === 'EDIT_SERVICE') itemData.editServiceId = dto.serviceId;
 
-        const booking = await this.prisma.booking.create({
-            data: {
-                userId: user.id,
-                totalAmount: total,
-                notes: dto.notes,
-                items: { create: [itemData] },
-            },
-            include: { items: true }
+        const booking = await this.withStudioLocks(studioSchedule ? [studioSchedule.studioId] : [], async db => {
+            if (studioSchedule) await this.requireStudioAvailability(db, studioSchedule);
+            const user = await this.resolveGuestUser(db, dto);
+            return db.booking.create({
+                data: {
+                    userId: user.id,
+                    totalAmount: total,
+                    notes: dto.notes,
+                    items: { create: [itemData] },
+                },
+                include: { items: true },
+            });
         });
 
         // Invoice path — skip Byl, email PDF directly
@@ -309,80 +436,68 @@ export class BookingsService {
         paymentType?: 'qpay' | 'invoice';
         userId?: number;
     }) {
-        let user: any = null;
-        if (dto.userId) {
-            user = await this.prisma.user.findUnique({ where: { id: dto.userId } });
-        }
-
-        if (!user && dto.email) {
-            user = await this.prisma.user.findFirst({ where: { email: dto.email } });
-        }
-        if (!user) {
-            user = await this.prisma.user.findFirst({ where: { phone: dto.phone } });
-        }
-        if (!user) {
-            user = await this.prisma.user.create({
-                data: {
-                    username: dto.name,
-                    email: dto.email || `guest_${dto.phone}@xtudio.guest`,
-                    phone: dto.phone,
-                    passwordHash: 'GUEST',
-                }
-            });
-        }
-
         const clientBaseUrl = process.env.CLIENT_URL || 'https://xtudio-six.vercel.app';
         const createdBookings: any[] = [];
 
-        // Create a SEPARATE booking for each cart item
-        for (const item of dto.items) {
-            const bookingDate = item.date.slice(0, 10);
-            // Build startTime/endTime as plain strings to avoid timezone issues.
-            // Шөнө дамнасан үед 24 цагийн модулиар нормчилно (ж: 22:00 + 4ц → "02:00:00")
-            const startTime = normalizeTime(item.time);
-            const endTime = minutesToTime(toMinutes(item.time) + Math.round(item.duration * 60));
-            const total = item.unitPrice * item.duration;
-
-            const bookingItemData: any = {
-                itemType: item.serviceType as ItemType,
-                quantity: item.duration,
-                unitPrice: item.unitPrice,
-                totalPrice: total,
-                bookingDate,
-                startTime,
-                endTime,
-            };
-
-            switch (item.serviceType) {
-                case 'STUDIO':
-                    bookingItemData.studioId = item.serviceId;
-                    break;
-                case 'LIVE_SERVICE':
-                    bookingItemData.liveServiceId = item.serviceId;
-                    break;
-                case 'PHOTOGRAPHER_SERVICE':
-                    bookingItemData.photographerServiceId = item.serviceId;
-                    break;
-                case 'EDIT_SERVICE':
-                    bookingItemData.editServiceId = item.serviceId;
-                    break;
-                case 'BUNDLE_SERVICE':
-                    bookingItemData.bundleServiceId = item.serviceId;
-                    break;
+        const studioSchedules = dto.items
+            .filter(item => item.serviceType === 'STUDIO')
+            .map(item => this.publicStudioSchedule(item));
+        await this.withStudioLocks(studioSchedules.map(schedule => schedule.studioId), async db => {
+            for (const schedule of studioSchedules) {
+                await this.requireStudioAvailability(db, schedule);
             }
 
-            const booking = await this.prisma.booking.create({
-                data: {
-                    userId: user.id,
-                    totalAmount: total,
-                    notes: dto.notes,
-                    items: { create: [bookingItemData] },
-                },
-                include: { items: true }
-            });
+            const user = await this.resolveGuestUser(db, dto);
+            // Create a SEPARATE booking for each cart item
+            for (const item of dto.items) {
+                const bookingDate = item.date.slice(0, 10);
+                // Build startTime/endTime as plain strings to avoid timezone issues.
+                // Шөнө дамнасан үед 24 цагийн модулиар нормчилно (ж: 22:00 + 4ц → "02:00:00")
+                const startTime = normalizeTime(item.time);
+                const endTime = minutesToTime(toMinutes(item.time) + Math.round(item.duration * 60));
+                const total = item.unitPrice * item.duration;
 
-            createdBookings.push({ booking, item, total });
-        }
+                const bookingItemData: any = {
+                    itemType: item.serviceType as ItemType,
+                    quantity: item.duration,
+                    unitPrice: item.unitPrice,
+                    totalPrice: total,
+                    bookingDate,
+                    startTime,
+                    endTime,
+                };
+
+                switch (item.serviceType) {
+                    case 'STUDIO':
+                        bookingItemData.studioId = item.serviceId;
+                        break;
+                    case 'LIVE_SERVICE':
+                        bookingItemData.liveServiceId = item.serviceId;
+                        break;
+                    case 'PHOTOGRAPHER_SERVICE':
+                        bookingItemData.photographerServiceId = item.serviceId;
+                        break;
+                    case 'EDIT_SERVICE':
+                        bookingItemData.editServiceId = item.serviceId;
+                        break;
+                    case 'BUNDLE_SERVICE':
+                        bookingItemData.bundleServiceId = item.serviceId;
+                        break;
+                }
+
+                const booking = await db.booking.create({
+                    data: {
+                        userId: user.id,
+                        totalAmount: total,
+                        notes: dto.notes,
+                        items: { create: [bookingItemData] },
+                    },
+                    include: { items: true }
+                });
+
+                createdBookings.push({ booking, item, total });
+            }
+        });
 
         const totalAmount = createdBookings.reduce((sum, b) => sum + b.total, 0);
         const firstBooking = createdBookings[0].booking;
@@ -573,19 +688,20 @@ export class BookingsService {
     private async syncUserContact(
         user: { id: number; username: string; email: string; phone: string | null },
         dto: { name?: string; phone?: string; email?: string },
+        db: Prisma.TransactionClient = this.prisma,
     ): Promise<void> {
         const patch: any = {};
         if (dto.name && dto.name !== user.username) patch.username = dto.name;
         if (dto.phone && dto.phone !== user.phone) patch.phone = dto.phone;
         if (dto.email && dto.email !== user.email) {
-            const taken = await this.prisma.user.findFirst({
+            const taken = await db.user.findFirst({
                 where: { email: dto.email, NOT: { id: user.id } },
                 select: { id: true },
             });
             if (!taken) patch.email = dto.email;
         }
         if (Object.keys(patch).length === 0) return;
-        await this.prisma.user.update({ where: { id: user.id }, data: patch });
+        await db.user.update({ where: { id: user.id }, data: patch });
     }
 
     // Manual booking creation (for Admin use)
@@ -595,6 +711,7 @@ export class BookingsService {
         phone: string;
         email?: string;
         date: string;     // 'YYYY-MM-DD'
+        endDate?: string; // Explicit end date for a manual studio rental
         startTime: string; // 'HH:MM'
         endTime: string;   // 'HH:MM'
         serviceType: 'STUDIO' | 'LIVE_SERVICE' | 'PHOTOGRAPHER_SERVICE' | 'EDIT_SERVICE';
@@ -604,52 +721,26 @@ export class BookingsService {
         paymentStatus: 'UNPAID' | 'PAID' | 'REFUNDED';
         notes?: string;
     }) {
-        // Find or create user.
-        // 1) Админ бүртгэлтэй хэрэглэгчийг сонгосон бол шууд түүгээр холбоно
-        // 2) Үгүй бол утсаар нь хайна (давхардсан хэрэглэгч үүсэхээс сэргийлнэ)
-        // 3) Олдохгүй бол шинээр үүсгэнэ
-        let user = dto.userId
-            ? await this.prisma.user.findUnique({ where: { id: Number(dto.userId) } })
-            : null;
-        if (dto.userId && !user) {
-            throw new NotFoundException(`User with ID ${dto.userId} not found`);
+        const bookingDate = dto.date?.slice(0, 10);
+        const bookingEndDate = this.studioEndDate(bookingDate, dto.endDate, dto.serviceType);
+        const startTime = normalizeTime(dto.startTime);
+        const endTime = normalizeTime(dto.endTime);
+        const schedule = { studioId: dto.serviceId, bookingDate, bookingEndDate, startTime, endTime };
+        if (dto.serviceType === 'STUDIO') {
+            this.checkBookingDate(bookingDate);
+            this.checkStudioTimes(dto.startTime, dto.endTime);
         }
-        if (!user) {
-            user = await this.prisma.user.findFirst({ where: { phone: dto.phone } });
-        }
-        if (!user) {
-            user = await this.prisma.user.create({
-                data: {
-                    username: dto.name,
-                    email: dto.email || `guest_${dto.phone}@xtudio.guest`,
-                    phone: dto.phone,
-                    passwordHash: 'GUEST',
-                }
-            });
-        } else {
-            // Байгаа хэрэглэгч дээр админы өөрчилсөн мэдээллийг шинэчилнэ
-            await this.syncUserContact(user, dto);
-        }
+        const durationHours = this.bookingHours(bookingDate, startTime, endTime, bookingEndDate);
 
-        const bookingDate = dto.date.slice(0, 10);
-
-        // Calculate duration in hours (шөнө дамнасан үед 24 цагийн модулиар: 20:00–02:00 = 6ц)
-        const durationMin = durationMinutes(dto.startTime, dto.endTime);
-        if (durationMin === 0) {
-            throw new BadRequestException('Эхлэх ба дуусах цаг ижил байж болохгүй.');
-        }
-        const durationHours = durationMin / 60;
-        const unitPrice = dto.totalAmount / durationHours;
-
-        const itemData: any = {
+        const itemData: Prisma.BookingItemUncheckedCreateWithoutBookingInput = {
             itemType: dto.serviceType as ItemType,
-            // quantity нь Int багана — 30 минутын алхмыг бүхэлчилнэ (үнэ нь unitPrice-аар яг таарна)
             quantity: Math.max(1, Math.round(durationHours)),
-            unitPrice,
+            unitPrice: dto.totalAmount / durationHours,
             totalPrice: dto.totalAmount,
             bookingDate,
-            startTime: normalizeTime(dto.startTime),
-            endTime: normalizeTime(dto.endTime),
+            bookingEndDate,
+            startTime,
+            endTime,
         };
 
         if (dto.serviceType === 'STUDIO') itemData.studioId = dto.serviceId;
@@ -657,22 +748,50 @@ export class BookingsService {
         if (dto.serviceType === 'PHOTOGRAPHER_SERVICE') itemData.photographerServiceId = dto.serviceId;
         if (dto.serviceType === 'EDIT_SERVICE') itemData.editServiceId = dto.serviceId;
 
-        const booking = await this.prisma.booking.create({
-            data: {
-                userId: user.id,
-                totalAmount: dto.totalAmount,
-                notes: dto.notes,
-                status: dto.status,
-                paymentStatus: dto.paymentStatus as any,
-                items: { create: [itemData] },
-            },
-            include: { items: true, user: true }
+        return this.withStudioLocks(dto.serviceType === 'STUDIO' ? [dto.serviceId] : [], async db => {
+            if (dto.serviceType === 'STUDIO' && ACTIVE_STUDIO_STATUSES.includes(dto.status ?? 'PENDING')) {
+                await this.requireStudioAvailability(db, schedule);
+            }
+
+            // Find or create user.
+            // 1) Админ бүртгэлтэй хэрэглэгчийг сонгосон бол шууд түүгээр холбоно
+            // 2) Үгүй бол утсаар нь хайна (давхардсан хэрэглэгч үүсэхээс сэргийлнэ)
+            // 3) Олдохгүй бол шинээр үүсгэнэ
+            let user = dto.userId
+                ? await db.user.findUnique({ where: { id: Number(dto.userId) } })
+                : null;
+            if (dto.userId && !user) {
+                throw new NotFoundException(`User with ID ${dto.userId} not found`);
+            }
+            if (!user) {
+                user = await db.user.findFirst({ where: { phone: dto.phone } });
+            }
+            if (!user) {
+                user = await db.user.create({
+                    data: {
+                        username: dto.name,
+                        email: dto.email || `guest_${dto.phone}@xtudio.guest`,
+                        phone: dto.phone,
+                        passwordHash: 'GUEST',
+                    }
+                });
+            } else {
+                // Байгаа хэрэглэгч дээр админы өөрчилсөн мэдээллийг шинэчилнэ
+                await this.syncUserContact(user, dto, db);
+            }
+
+            return db.booking.create({
+                data: {
+                    userId: user.id,
+                    totalAmount: dto.totalAmount,
+                    notes: dto.notes,
+                    status: dto.status,
+                    paymentStatus: dto.paymentStatus,
+                    items: { create: [itemData] },
+                },
+                include: { items: true, user: true },
+            });
         });
-
-        // Trigger email/invoice generation if marked PAID?
-        // Admins can trigger this themselves if needed, or we just rely on standard flows.
-
-        return booking;
     }
 
     private formatServiceDetails(items: any[]): string {
@@ -692,10 +811,21 @@ export class BookingsService {
             
             let timeStr = item.bookingDate || '';
             if (item.startTime && item.endTime) {
-                timeStr += ` ${item.startTime.substring(0, 5)}-${item.endTime.substring(0, 5)}`;
+                const endDate = item.bookingEndDate ? `${item.bookingEndDate} ` : '';
+                timeStr += ` ${item.startTime.substring(0, 5)} – ${endDate}${item.endTime.substring(0, 5)}`;
             }
             return `• ${name} (${timeStr})`;
         }).join('<br/>');
+    }
+
+    private getLinkedBookingIds(value: string | null): number[] {
+        if (!value) return [];
+        try {
+            const ids: unknown = JSON.parse(value);
+            return Array.isArray(ids) ? ids.filter(id => Number.isInteger(id) && id > 0) : [];
+        } catch {
+            return [];
+        }
     }
 
     // Confirm payment from webhook
@@ -710,49 +840,54 @@ export class BookingsService {
             throw new NotFoundException(`Payment with Byl checkout ID ${bylCheckoutId} not found`);
         }
 
-        // Capture whether this was already paid BEFORE updating
-        const wasAlreadyPaid = payment.status === 'PAID';
+        const ids = [payment.bookingId, ...this.getLinkedBookingIds(payment.linkedBookingIds)];
 
-        // Update payment status
-        await this.prisma.payment.update({
-            where: { id: payment.id },
-            data: {
-                status: 'PAID',
-                paidAt: new Date(),
-            },
-        });
-
-        // Update the primary booking status
-        const updatedBooking = await this.prisma.booking.update({
-            where: { id: payment.bookingId },
-            data: {
-                paymentStatus: 'PAID',
-                status: 'CONFIRMED',
-            },
-            include: { user: true, items: true }
-        });
-
-        // Also confirm all linked bookings from the same cart session
-        if (payment.linkedBookingIds) {
-            try {
-                const linkedIds: number[] = JSON.parse(payment.linkedBookingIds);
-                if (linkedIds.length > 0) {
-                    await this.prisma.booking.updateMany({
-                        where: { id: { in: linkedIds } },
-                        data: {
-                            paymentStatus: 'PAID',
-                            status: 'CONFIRMED',
-                        },
-                    });
-                    this.logger.log(`Confirmed linked bookings: ${linkedIds.join(', ')} along with booking #${payment.bookingId}`);
-                }
-            } catch (e) {
-                this.logger.error(`Failed to parse/confirm linkedBookingIds for payment #${payment.id}: ${e.message}`);
+        const { wasAlreadyPaid, updatedBooking, requiresReview } = await this.prisma.$transaction(async db => {
+            const changed = await db.payment.updateMany({
+                where: { id: payment.id, status: { not: 'PAID' } },
+                data: { status: 'PAID', paidAt: new Date() },
+            });
+            const bookingIds = [...new Set(ids)].sort((a, b) => a - b);
+            await db.$queryRaw`SELECT id FROM bookings WHERE id IN (${Prisma.join(bookingIds)}) ORDER BY id FOR UPDATE`;
+            const bookings = await db.booking.findMany({ where: { id: { in: bookingIds } }, include: { items: true } });
+            const reopening = bookings.filter(booking =>
+                booking.status === 'CANCELLED' && booking.items.some(item => item.studioId !== null),
+            );
+            if (changed.count === 0) {
+                const updatedBooking = await db.booking.findUniqueOrThrow({
+                    where: { id: payment.bookingId },
+                    include: { user: true, items: true },
+                });
+                return { wasAlreadyPaid: true, updatedBooking, requiresReview: reopening.length > 0 };
             }
-        }
+            await this.lockStudios(db, reopening.flatMap(booking =>
+                booking.items.flatMap(item => item.studioId === null ? [] : [item.studioId]),
+            ));
+
+            const reviewIds = new Set<number>();
+            for (const booking of reopening) {
+                if (await this.hasStudioConflictOnReopen(db, booking)) reviewIds.add(booking.id);
+            }
+
+            for (const booking of bookings) {
+                const completedStudio = booking.status === 'COMPLETED' && booking.items.some(item => item.studioId !== null);
+                await db.booking.update({
+                    where: { id: booking.id },
+                    data: {
+                        paymentStatus: 'PAID',
+                        status: reviewIds.has(booking.id) || completedStudio ? booking.status : 'CONFIRMED',
+                    },
+                });
+            }
+            const updatedBooking = await db.booking.findUniqueOrThrow({
+                where: { id: payment.bookingId },
+                include: { user: true, items: true },
+            });
+            return { wasAlreadyPaid: changed.count === 0, updatedBooking, requiresReview: reviewIds.size > 0 };
+        }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
 
         // Send success email only if payment was NOT already paid before this call
-        if (!wasAlreadyPaid && updatedBooking.user?.email) {
+        if (!wasAlreadyPaid && !requiresReview && updatedBooking.user?.email) {
             this.mailService.sendOrderConfirmationEmail(
                 updatedBooking.user.email,
                 updatedBooking.id,
@@ -766,12 +901,14 @@ export class BookingsService {
         if (!wasAlreadyPaid) {
             this.adminNotificationService.createNotification(
                 'PAYMENT_CONFIRMED',
-                `Төлбөр амжилттай: Захиалга #ORD-${payment.bookingId.toString().padStart(4, '0')} (${Number(payment.amount).toLocaleString()}₮)`,
+                requiresReview
+                    ? `Төлбөр орсон ч студийн захиалга давхардсан байна. #ORD-${payment.bookingId.toString().padStart(4, '0')}`
+                    : `Төлбөр амжилттай: Захиалга #ORD-${payment.bookingId.toString().padStart(4, '0')} (${Number(payment.amount).toLocaleString()}₮)`,
                 payment.bookingId,
             ).catch(() => {});
         }
 
-        return { success: true, bookingId: payment.bookingId };
+        return { success: true, bookingId: payment.bookingId, requiresReview };
     }
 
     // Verify payment status from Byl.mn API and confirm if paid
@@ -788,6 +925,15 @@ export class BookingsService {
 
         // Already paid — webhook already confirmed, just send confirmation email if needed
         if (payment.status === 'PAID') {
+            const cancelledStudio = await this.prisma.booking.findFirst({
+                where: {
+                    id: { in: [bookingId, ...this.getLinkedBookingIds(payment.linkedBookingIds)] },
+                    status: 'CANCELLED',
+                    items: { some: { itemType: 'STUDIO' } },
+                },
+                select: { id: true },
+            });
+            if (cancelledStudio) return { success: true, bookingId, alreadyPaid: true, requiresReview: true };
             // Ensure success email is sent (in case webhook confirmed but email failed)
             const booking = (payment as any).booking;
             if (booking?.user?.email) {
@@ -825,80 +971,61 @@ export class BookingsService {
         serviceId: number,
         date: string, // 'YYYY-MM-DD'
     ): Promise<string[]> {
-        const bookingDate = date.slice(0, 10);
-        // Өмнөх өдрөөс шөнө дамжсан захиалга (ж: 20:00–02:00) энэ өдрийн эхний
-        // цагуудыг эзэлдэг тул хоёр өдрийн захиалгыг хамт татна
+        const bookingDate = date?.slice(0, 10);
+        this.checkBookingDate(bookingDate);
         const prevDate = shiftDate(bookingDate, -1);
-
-        // Build where clause for the specific service
-        const serviceWhere: any = { itemType: serviceType, bookingDate: { in: [prevDate, bookingDate] } };
-        if (serviceType === 'STUDIO') serviceWhere.studioId = serviceId;
-        if (serviceType === 'LIVE_SERVICE') serviceWhere.liveServiceId = serviceId;
-        if (serviceType === 'PHOTOGRAPHER_SERVICE') serviceWhere.photographerServiceId = serviceId;
-        if (serviceType === 'EDIT_SERVICE') serviceWhere.editServiceId = serviceId;
-
-        const items = await this.prisma.bookingItem.findMany({
-            where: {
-                ...serviceWhere,
-                booking: {
-                    status: 'CONFIRMED',
-                    paymentStatus: 'PAID',
-                },
+        const where: Prisma.BookingItemWhereInput = serviceType === 'STUDIO'
+            ? this.studioItemsInWindow(serviceId, bookingDate, bookingDate)
+            : {
+                itemType: serviceType,
+                bookingDate: { in: [prevDate, bookingDate] },
+                booking: { status: 'CONFIRMED', paymentStatus: 'PAID' },
                 startTime: { not: null },
                 endTime: { not: null },
-            },
-            select: { bookingDate: true, startTime: true, endTime: true },
-        });
+            };
+        if (serviceType === 'LIVE_SERVICE') where.liveServiceId = serviceId;
+        if (serviceType === 'PHOTOGRAPHER_SERVICE') where.photographerServiceId = serviceId;
+        if (serviceType === 'EDIT_SERVICE') where.editServiceId = serviceId;
 
-        // All 30-minute slots across the full 24-hour day (00:00 – 23:30)
-        const ALL_TIMES = Array.from({ length: 48 }, (_, i) => {
-            const h = Math.floor(i / 2);
-            const m = i % 2 === 0 ? '00' : '30';
-            return `${String(h).padStart(2, '0')}:${m}`;
+        const items = await this.prisma.bookingItem.findMany({
+            where,
+            select: { bookingDate: true, bookingEndDate: true, startTime: true, endTime: true },
         });
-
+        const spans = items.flatMap(item => item.startTime && item.endTime
+            ? [bookingSpan(item.bookingDate, item.startTime, item.endTime, item.bookingEndDate)]
+            : []);
+        const midnight = Date.parse(`${bookingDate}T00:00:00Z`) / 60000;
         const bookedTimes: string[] = [];
 
-        for (const time of ALL_TIMES) {
-            const [h, m] = time.split(':').map(Number);
-            const slotStart = h * 60 + m; // minutes from midnight
-            const slotEnd = slotStart + 30; // 30-minute slot
-
-            const overlaps = items.some(item => {
-                if (!item.startTime || !item.endTime) return false;
-                // startTime/endTime stored as "HH:MM:SS" — шөнө дамнасан бол
-                // үргэлжлэх хугацаа нь 24 цагийн модулиар тооцогдоно
-                const duration = durationMinutes(item.startTime, item.endTime);
-                if (duration === 0) return false;
-                // Өмнөх өдрийн захиалгыг сөрөг тэнхлэг рүү шилжүүлнэ (ж: 22:00 → -120)
-                const bookedStart = toMinutes(item.startTime) - (item.bookingDate === bookingDate ? 0 : 1440);
-                const bookedEnd = bookedStart + duration;
-                // Overlap: slot starts before booking ends AND slot ends after booking starts
-                return slotStart < bookedEnd && slotEnd > bookedStart;
-            });
-
-            if (overlaps) bookedTimes.push(time);
+        for (let minute = 0; minute < 1440; minute += 30) {
+            const start = midnight + minute;
+            if (spans.some(span => overlaps(span, { start, end: start + 30 }))) {
+                bookedTimes.push(minutesToTime(minute).slice(0, 5));
+            }
         }
-
         return bookedTimes;
     }
 
     // Update booking status
     async updateStatus(id: number, status: BookingStatus) {
-        const booking = await this.prisma.booking.findUnique({ where: { id } });
+        const { previousStatus, updated } = await this.prisma.$transaction(async db => {
+            await db.$queryRaw`SELECT id FROM bookings WHERE id = ${id} FOR UPDATE`;
+            const booking = await db.booking.findUnique({ where: { id }, include: { items: true } });
+            if (!booking) throw new NotFoundException(`Booking with ID ${id} not found`);
 
-        if (!booking) {
-            throw new NotFoundException(`Booking with ID ${id} not found`);
-        }
-
-        const updated = await this.prisma.booking.update({
-            where: { id },
-            data: { status },
-            include: {
-                user: true,
-                items: true,
+            if (ACTIVE_STUDIO_STATUSES.includes(status) && !ACTIVE_STUDIO_STATUSES.includes(booking.status)) {
+                await this.lockStudios(db, booking.items.flatMap(item => item.studioId === null ? [] : [item.studioId]));
+                if (await this.hasStudioConflictOnReopen(db, booking)) {
+                    throw new ConflictException('Сонгосон хугацаанд студи захиалгатай байна.');
+                }
             }
-        });
+            const updated = await db.booking.update({
+                where: { id },
+                data: { status },
+                include: { user: true, items: true },
+            });
+            return { previousStatus: booking.status, updated };
+        }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
 
         // Trigger an admin notification when an order is cancelled
         if (status === 'CANCELLED') {
@@ -917,7 +1044,7 @@ export class BookingsService {
         }
 
         // Send confirmation email when status is set to CONFIRMED
-        if (status === 'CONFIRMED' && booking.status !== 'CONFIRMED' && updated.user?.email) {
+        if (status === 'CONFIRMED' && previousStatus !== 'CONFIRMED' && updated.user?.email) {
             await this.mailService.sendOrderConfirmationEmail(
                 updated.user.email,
                 updated.id,
@@ -984,81 +1111,88 @@ export class BookingsService {
 
     // Admin update booking
     async updateBookingDetails(id: number, dto: any) {
-        const booking = await this.prisma.booking.findUnique({
-            where: { id },
-            include: { user: true, items: true }
-        });
+        return this.prisma.$transaction(async db => {
+            await db.$queryRaw`SELECT id FROM bookings WHERE id = ${id} FOR UPDATE`;
+            const booking = await db.booking.findUnique({
+                where: { id },
+                include: { user: true, items: true },
+            });
+            if (!booking) throw new NotFoundException(`Booking with ID ${id} not found`);
 
-        if (!booking) {
-            throw new NotFoundException(`Booking with ID ${id} not found`);
-        }
+            const item = booking.items[0];
+            if (item) {
+                const serviceType = dto.serviceType ?? item.itemType;
+                const studioId = serviceType === 'STUDIO' ? Number(dto.serviceId ?? item.studioId) : null;
+                const bookingDate = dto.date ? dto.date.slice(0, 10) : item.bookingDate;
+                const bookingEndDate = this.studioEndDate(
+                    bookingDate,
+                    dto.endDate !== undefined ? dto.endDate : item.bookingEndDate,
+                    serviceType,
+                );
+                if (bookingEndDate && !item.bookingEndDate) {
+                    throw new BadRequestException('Олон өдрийн студийн захиалгыг гараар шинээр бүртгэнэ.');
+                }
+                const startTime = dto.startTime ? normalizeTime(dto.startTime) : item.startTime;
+                const endTime = dto.endTime ? normalizeTime(dto.endTime) : item.endTime;
+                const scheduleChanged = bookingDate !== item.bookingDate || bookingEndDate !== item.bookingEndDate
+                    || startTime !== item.startTime || endTime !== item.endTime || studioId !== item.studioId;
+                const reopens = !ACTIVE_STUDIO_STATUSES.includes(booking.status);
+                if (studioId !== null && (scheduleChanged || reopens)) {
+                    this.checkBookingDate(bookingDate);
+                    this.checkStudioTimes(dto.startTime ?? startTime, dto.endTime ?? endTime);
+                    if (ACTIVE_STUDIO_STATUSES.includes(dto.status ?? booking.status)) {
+                        await this.lockStudios(db, [studioId]);
+                        await this.requireStudioAvailability(db, {
+                            studioId, bookingDate, bookingEndDate, startTime: startTime!, endTime: endTime!,
+                        }, id);
+                    }
+                }
 
-        // Хэрэглэгч: админ хайлтаас өөр бүртгэлтэй хэрэглэгч сонгосон бол захиалгыг
-        // тэр хэрэглэгч рүү шилжүүлнэ, эс тэгвээс одоогийн хэрэглэгчийн мэдээллийг шинэчилнэ
-        let targetUserId = booking.userId;
-        if (dto.userId && Number(dto.userId) !== booking.userId) {
-            const picked = await this.prisma.user.findUnique({ where: { id: Number(dto.userId) } });
-            if (!picked) throw new NotFoundException(`User with ID ${dto.userId} not found`);
-            targetUserId = picked.id;
-            await this.syncUserContact(picked, dto);
-        } else if (dto.name !== undefined || dto.phone !== undefined || dto.email !== undefined) {
-            await this.syncUserContact(booking.user, dto);
-        }
+                const data: Prisma.BookingItemUncheckedUpdateInput = {};
+                if (dto.date) data.bookingDate = bookingDate;
+                if (dto.endDate !== undefined) data.bookingEndDate = bookingEndDate;
+                if (dto.startTime) data.startTime = startTime;
+                if (dto.endTime) data.endTime = endTime;
 
-        const date = dto.date ? dto.date.slice(0, 10) : undefined;
-        let durationHours = 1;
+                if (dto.totalAmount !== undefined) data.totalPrice = dto.totalAmount;
+                if (startTime && endTime && (dto.startTime || dto.endTime || dto.endDate !== undefined || dto.totalAmount !== undefined)) {
+                    const hours = this.bookingHours(bookingDate, startTime, endTime, bookingEndDate);
+                    data.quantity = Math.max(1, Math.round(hours));
+                    data.unitPrice = Number(dto.totalAmount ?? item.totalPrice) / hours;
+                }
 
-        if (dto.startTime && dto.endTime) {
-            // Шөнө дамнасан үед 24 цагийн модулиар (20:00–02:00 = 6ц)
-            const durationMin = durationMinutes(dto.startTime, dto.endTime);
-            if (durationMin === 0) {
-                throw new BadRequestException('Эхлэх ба дуусах цаг ижил байж болохгүй.');
+                if (dto.serviceType) {
+                    data.itemType = dto.serviceType;
+                    data.studioId = studioId;
+                    data.liveServiceId = serviceType === 'LIVE_SERVICE' ? Number(dto.serviceId) : null;
+                    data.photographerServiceId = serviceType === 'PHOTOGRAPHER_SERVICE' ? Number(dto.serviceId) : null;
+                    data.editServiceId = serviceType === 'EDIT_SERVICE' ? Number(dto.serviceId) : null;
+                    data.bundleServiceId = serviceType === 'BUNDLE_SERVICE' ? Number(dto.serviceId) : null;
+                }
+                if (Object.keys(data).length) {
+                    await db.bookingItem.update({ where: { id: item.id }, data });
+                }
             }
-            durationHours = durationMin / 60;
-        }
 
-        const unitPrice = dto.totalAmount ? dto.totalAmount / (durationHours || 1) : undefined;
+            const targetUserId = dto.userId ? Number(dto.userId) : booking.userId;
+            const targetUser = targetUserId === booking.userId
+                ? booking.user
+                : await db.user.findUnique({ where: { id: targetUserId } });
+            if (!targetUser) throw new NotFoundException(`User with ID ${targetUserId} not found`);
+            await this.syncUserContact(targetUser, dto, db);
 
-        // Update the primary order item
-        if (booking.items.length > 0) {
-            const itemMap: any = {};
-            if (date) itemMap.bookingDate = date;
-            if (dto.startTime) itemMap.startTime = normalizeTime(dto.startTime);
-            if (dto.endTime) itemMap.endTime = normalizeTime(dto.endTime);
-            if (unitPrice !== undefined) itemMap.unitPrice = unitPrice;
-            if (dto.totalAmount !== undefined) itemMap.totalPrice = dto.totalAmount;
-            if (dto.startTime && dto.endTime) itemMap.quantity = Math.max(1, Math.round(durationHours));
-
-            if (dto.serviceType) itemMap.itemType = dto.serviceType as ItemType;
-
-            if (dto.serviceType === 'STUDIO') { itemMap.studioId = Number(dto.serviceId); itemMap.liveServiceId = null; itemMap.photographerServiceId = null; itemMap.editServiceId = null; itemMap.bundleServiceId = null; }
-            else if (dto.serviceType === 'LIVE_SERVICE') { itemMap.liveServiceId = Number(dto.serviceId); itemMap.studioId = null; itemMap.photographerServiceId = null; itemMap.editServiceId = null; itemMap.bundleServiceId = null; }
-            else if (dto.serviceType === 'PHOTOGRAPHER_SERVICE') { itemMap.photographerServiceId = Number(dto.serviceId); itemMap.studioId = null; itemMap.liveServiceId = null; itemMap.editServiceId = null; itemMap.bundleServiceId = null; }
-            else if (dto.serviceType === 'EDIT_SERVICE') { itemMap.editServiceId = Number(dto.serviceId); itemMap.studioId = null; itemMap.liveServiceId = null; itemMap.photographerServiceId = null; itemMap.bundleServiceId = null; }
-            else if (dto.serviceType === 'BUNDLE_SERVICE') { itemMap.bundleServiceId = Number(dto.serviceId); itemMap.studioId = null; itemMap.liveServiceId = null; itemMap.photographerServiceId = null; itemMap.editServiceId = null; }
-
-            if (Object.keys(itemMap).length > 0) {
-                await this.prisma.bookingItem.update({
-                    where: { id: booking.items[0].id },
-                    data: itemMap
-                });
-            }
-        }
-
-        // Update the booking itself
-        const updated = await this.prisma.booking.update({
-            where: { id },
-            data: {
-                userId: targetUserId,
-                totalAmount: dto.totalAmount !== undefined ? dto.totalAmount : booking.totalAmount,
-                notes: dto.notes !== undefined ? dto.notes : booking.notes,
-                status: dto.status !== undefined ? dto.status : booking.status,
-                paymentStatus: dto.paymentStatus !== undefined ? dto.paymentStatus as any : booking.paymentStatus,
-            },
-            include: { user: true, items: true }
-        });
-
-        return updated;
+            return db.booking.update({
+                where: { id },
+                data: {
+                    userId: targetUserId,
+                    totalAmount: dto.totalAmount,
+                    notes: dto.notes,
+                    status: dto.status,
+                    paymentStatus: dto.paymentStatus,
+                },
+                include: { user: true, items: true },
+            });
+        }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
     }
 
     // Delete booking completely (Admin hard delete)

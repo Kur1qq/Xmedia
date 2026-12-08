@@ -102,6 +102,11 @@ export function CartDrawer() {
                 body: JSON.stringify(payload),
             });
 
+            if (res.status === 409) {
+                toast.error("Сагсан дахь студийн сонгосон хугацаа захиалгатай байна. Өөр цаг сонгоно уу.");
+                return;
+            }
+
             if (!res.ok) throw new Error("Алдаа гарлаа");
 
             const data = await res.json();

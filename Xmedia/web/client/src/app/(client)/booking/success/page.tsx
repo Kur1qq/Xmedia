@@ -13,6 +13,7 @@ function SuccessContent() {
     const bookingId = searchParams.get("bookingId");
     const [verifying, setVerifying] = useState(true);
     const [verified, setVerified] = useState(false);
+    const [requiresReview, setRequiresReview] = useState(false);
 
     useEffect(() => {
         if (!bookingId) {
@@ -25,7 +26,8 @@ function SuccessContent() {
         fetch(`${API}/bookings/${bookingId}/verify-payment`, { method: "POST" })
             .then((res) => res.json())
             .then((data) => {
-                setVerified(data.success === true);
+                setRequiresReview(data.requiresReview === true);
+                setVerified(data.success === true && data.requiresReview !== true);
             })
             .catch(() => {
                 setVerified(false);
@@ -54,12 +56,14 @@ function SuccessContent() {
                     )}
                 </div>
                 <h1 className="text-2xl font-bold text-white">
-                    {verifying ? "Төлбөр шалгаж байна..." : verified ? "Захиалга амжилттай!" : "Нэхэмжлэл хүлээгдэж байна..."}
+                    {verifying ? "Төлбөр шалгаж байна..." : requiresReview ? "Захиалгыг шалгаж байна" : verified ? "Захиалга амжилттай!" : "Нэхэмжлэл хүлээгдэж байна..."}
                 </h1>
                 <p className="text-gray-400 mt-2">
                     {verifying
                         ? "Түр хүлээнэ үү, төлбөрийн мэдээллийг баталгаажуулж байна."
-                        : verified
+                        : requiresReview
+                            ? "Төлбөр орсон. Студийн захиалгыг баталгаажуулах талаар бид тантай холбогдоно."
+                            : verified
                             ? "Таны төлбөр амжилттай төлөгдлөө. Бид тантай удахгүй холбогдох болно."
                             : "Таны захиалга бүртгэгдсэн боловч төлбөр хараахан баталгаажаагүй байна. Төлбөр хийгдсэний дараа автоматаар баталгаажих болно."}
                 </p>

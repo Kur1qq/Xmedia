@@ -9,7 +9,7 @@ import { Calendar } from "@/components/ui/calendar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { format } from "date-fns";
+import { addDays, format } from "date-fns";
 import { toast } from "sonner";
 import { useCartStore } from "@/lib/store/cart";
 import { fetchBookedSlots, HALF_HOURLY_TIMES } from "@/lib/booking-slots";
@@ -19,6 +19,12 @@ import { useRouter } from "next/navigation";
 import { loadCustomerInfo, saveCustomerInfo } from "@/lib/customer";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000/api";
+
+function fetchStudioSlots(studioId: number, date: Date) {
+    return Promise.all([date, addDays(date, 1)].map(day =>
+        fetchBookedSlots("STUDIO", studioId, format(day, "yyyy-MM-dd"))
+    ));
+}
 
 interface StudioPackage {
     id: number;
@@ -60,7 +66,7 @@ export default function StudiosPage() {
         return adjustedDiff > 0 ? Math.round(adjustedDiff / 60 * 10) / 10 : 1;
     };
 
-    const [bookedTimes, setBookedTimes] = useState<string[]>([]);
+    const [bookedTimes, setBookedTimes] = useState<string[][]>([[], []]);
     const [loadingSlots, setLoadingSlots] = useState(false);
     const [showPaymentModal, setShowPaymentModal] = useState(false);
     const [calendarOpen, setCalendarOpen] = useState(false);
@@ -122,12 +128,14 @@ export default function StudiosPage() {
     }, [form.name, form.phone, form.email]);
 
     useEffect(() => {
-        if (!form.date || !activeStudio || !isBooking) { setBookedTimes([]); return; }
+        if (!form.date || !activeStudio || !isBooking) return;
+        let current = true;
         setLoadingSlots(true);
-        setForm(prev => ({ ...prev, time: "" }));
-        fetchBookedSlots("STUDIO", activeStudio.id, format(form.date, "yyyy-MM-dd"))
-            .then(setBookedTimes)
-            .finally(() => setLoadingSlots(false));
+        setForm(prev => ({ ...prev, time: "", endTime: "" }));
+        fetchStudioSlots(activeStudio.id, form.date)
+            .then(slots => { if (current) setBookedTimes(slots); })
+            .finally(() => { if (current) setLoadingSlots(false); });
+        return () => { current = false; };
     }, [form.date, isBooking, activeStudio?.id]);
 
     const getImage = (s: Studio): string => {
@@ -165,6 +173,12 @@ export default function StudiosPage() {
         if (!form.time) { toast.error("Цагаа сонгоно уу."); return false; }
         if (!form.date) { toast.error("Огноогоо сонгоно уу."); return false; }
         if (!currentPackage) { toast.error("Багц сонгоно уу."); return false; }
+        const [hour, minute] = form.time.split(":").map(Number);
+        const start = hour * 60 + minute;
+        if (hasBookedSlot(start, start + currentDuration * 60)) {
+            toast.error("Сонгосон багцын хугацаанд студи захиалгатай байна. Өөр цаг эсвэл багц сонгоно уу.");
+            return false;
+        }
         return true;
     };
 
@@ -188,9 +202,10 @@ export default function StudiosPage() {
         if (!user) { saveCustomerInfo({ name: form.name, phone: form.phone, email: form.email }); }
         setSubmitting(true);
         try {
+            const date = form.date!;
             const payload: Record<string, unknown> = {
                 name: form.name, phone: form.phone, email: form.email,
-                date: format(form.date!, "yyyy-MM-dd"), time: form.time,
+                date: format(date, "yyyy-MM-dd"), time: form.time,
                 duration: currentDuration,
                 serviceType: "STUDIO", serviceId: activeStudio.id,
                 unitPrice: currentTotalPrice / currentDuration,
@@ -202,6 +217,12 @@ export default function StudiosPage() {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload),
             });
+            if (res.status === 409) {
+                setForm(prev => ({ ...prev, time: "", endTime: "" }));
+                setBookedTimes(await fetchStudioSlots(activeStudio.id, date));
+                toast.error("Сонгосон хугацаанд студи захиалгатай байна.");
+                return;
+            }
             if (!res.ok) throw new Error();
             const data = await res.json();
             setShowPaymentModal(false);
@@ -222,19 +243,19 @@ export default function StudiosPage() {
 
     const closeBooking = () => { setIsBooking(false); setExtraHoursChecked(false); setForm(prev => ({ ...prev, date: undefined, time: "" })); };
 
-    // Helper: check if a start time slot is unavailable (booked or no room for 1hr)
-    const isStartTimeDisabled = (t: string): boolean => {
-        if (bookedTimes.includes(t)) return true;
-        if (!currentPackage || !currentPackage.hours) return false;
-        const [sh, sm] = t.split(":").map(Number);
-        const startMins = sh * 60 + sm;
-        for (let m = startMins; m < startMins + 60; m += 30) {
-            const checkH = Math.floor(m / 60) % 24;
-            const checkM = m % 60;
-            const checkStr = `${String(checkH).padStart(2, "0")}:${checkM === 0 ? "00" : "30"}`;
-            if (bookedTimes.includes(checkStr)) return true;
+    const hasBookedSlot = (start: number, end: number): boolean => {
+        for (let minute = start; minute < end; minute += 30) {
+            const day = Math.floor(minute / 1440);
+            const slot = HALF_HOURLY_TIMES[(minute % 1440) / 30];
+            if (bookedTimes[day]?.includes(slot)) return true;
         }
         return false;
+    };
+
+    const isStartTimeDisabled = (time: string): boolean => {
+        const [hour, minute] = time.split(":").map(Number);
+        const start = hour * 60 + minute;
+        return hasBookedSlot(start, start + (currentPackage?.hours ? 60 : 30));
     };
 
     return (
@@ -486,13 +507,7 @@ export default function StudiosPage() {
                                                                                         const diffHrs = diffMins / 60;
                                                                                         if (diffHrs < 1 || diffHrs > currentDuration) return false;
                                                                                     }
-                                                                                    for (let m = startMins; m < candidateMins; m += 30) {
-                                                                                        const checkH = Math.floor(m / 60) % 24;
-                                                                                        const checkM = m % 60;
-                                                                                        const checkStr = `${String(checkH).padStart(2, "0")}:${checkM === 0 ? "00" : "30"}`;
-                                                                                        if (bookedTimes.includes(checkStr)) return false;
-                                                                                    }
-                                                                                    return true;
+                                                                                    return !hasBookedSlot(startMins, candidateMins);
                                                                                 }).map(t => (
                                                                                     <option key={t} value={t} className="bg-[#1a1a1a]">{t}</option>
                                                                                 ))}
@@ -504,20 +519,11 @@ export default function StudiosPage() {
                                                                         const [sh, sm] = form.time.split(":").map(Number);
                                                                         const startMins = sh * 60 + sm;
                                                                         let maxAvailable = currentDuration;
-                                                                        let hitConflict = false;
                                                                         for (let hrs = 1; hrs <= currentDuration; hrs++) {
-                                                                            const candidateMins = startMins + hrs * 60;
-                                                                            for (let m = startMins; m < candidateMins; m += 30) {
-                                                                                const checkH = Math.floor(m / 60) % 24;
-                                                                                const checkM = m % 60;
-                                                                                const checkStr = `${String(checkH).padStart(2, "0")}:${checkM === 0 ? "00" : "30"}`;
-                                                                                if (bookedTimes.includes(checkStr)) {
-                                                                                    hitConflict = true;
-                                                                                    maxAvailable = hrs - 1;
-                                                                                    break;
-                                                                                }
+                                                                            if (hasBookedSlot(startMins, startMins + hrs * 60)) {
+                                                                                maxAvailable = hrs - 1;
+                                                                                break;
                                                                             }
-                                                                            if (hitConflict) break;
                                                                         }
                                                                         if (maxAvailable > 0 && maxAvailable < currentDuration) {
                                                                             return (

@@ -4,7 +4,7 @@ import { useEffect, useState, useMemo, useCallback } from "react";
 import { X, CheckCircle, Clock, XCircle, ChevronDown, Package, CalendarDays, List, ChevronLeft, ChevronRight, ArrowLeft, User, CreditCard, Activity, Calendar, Edit2, Trash2, Mail, MoreVertical, Download, Search } from "lucide-react";
 import { toast } from "sonner";
 import { getAdminInfo } from "@/lib/auth";
-import { durationMinutes, formatTimeRange, isOvernight, shiftDateKey, toClock, toSpan } from "@/lib/time";
+import { durationMinutes, formatTimeRange, isOvernight, shiftDateKey, toClock, toMinutes } from "@/lib/time";
 import * as xlsx from "xlsx";
 
 // Хайлтаас олдсон бүртгэлтэй хэрэглэгч
@@ -48,6 +48,15 @@ function getBookingTitle(booking: any): string {
         case 'BUNDLE_SERVICE': return `Багц: ${item.bundleService?.name || '(Нэргүй)'}`;
         default: return `Үйлчилгээ: ${item.service?.name || '(Нэргүй)'}`;
     }
+}
+
+function calendarDateKey(date: Date) {
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function studioRangeLabel(item?: { bookingDate: string; bookingEndDate?: string; startTime?: string; endTime?: string }) {
+    if (!item?.bookingEndDate) return '';
+    return `${item.bookingDate} ${toClock(item.startTime)} – ${item.bookingEndDate} ${toClock(item.endTime)}`;
 }
 
 const TYPE_COLORS: Record<string, { bg: string; text: string; dot: string; label: string }> = {
@@ -96,14 +105,23 @@ export default function BookingsPage() {
     const [isAddModalOpen, setIsAddModalOpen] = useState(false);
     const [modalMode, setModalMode] = useState<'add' | 'edit'>('add');
     const [editBookingId, setEditBookingId] = useState<number | null>(null);
+    const [editingStudioRange, setEditingStudioRange] = useState(false);
     const [addForm, setAddForm] = useState({
         userId: null as number | null,   // Бүртгэлтэй хэрэглэгчийг сонгосон бол түүний ID
         name: '', phone: '', email: '',
         date: shortDate(new Date()) ? new Date().toISOString().split('T')[0] : '',
-        startTime: '10:00', endTime: '12:00',
+        endDate: '', startTime: '10:00', endTime: '12:00',
         serviceType: 'STUDIO', serviceId: '',
         totalAmount: 100000, status: 'CONFIRMED', paymentStatus: 'PAID', notes: ''
     });
+    const canSetEndDate = addForm.serviceType === 'STUDIO' && (modalMode === 'add' || editingStudioRange);
+    const hasEndDate = canSetEndDate && Boolean(addForm.endDate);
+    const bookingDuration = addForm.startTime && addForm.endTime
+        ? hasEndDate
+            ? (Date.parse(addForm.endDate) - Date.parse(addForm.date)) / 60000
+                + toMinutes(addForm.endTime) - toMinutes(addForm.startTime)
+            : durationMinutes(addForm.startTime, addForm.endTime)
+        : 0;
     const [serviceOptions, setServiceOptions] = useState<{ id: string; name: string }[]>([]);
     const [serviceOptionsLoading, setServiceOptionsLoading] = useState(false);
     const [timeConflict, setTimeConflict] = useState<string | null>(null);
@@ -339,48 +357,17 @@ export default function BookingsPage() {
         e.preventDefault();
         setTimeConflict(null);
 
-        // Studio overlap check using already-loaded bookings
-        if (addForm.serviceType === 'STUDIO' && addForm.serviceId && addForm.date && addForm.startTime && addForm.endTime) {
-            const newStart = addForm.startTime;
-            const newEnd = addForm.endTime;
-            // Шөнө дамнасан захиалгыг (ж: 20:00–02:00 = 6ц) зөвшөөрнө — цагийг
-            // мөрөөр биш, үргэлжлэх хугацаагаар шалгана
-            const newDuration = durationMinutes(newStart, newEnd);
-            if (newDuration === 0) {
+        if (addForm.serviceType === 'STUDIO') {
+            if (hasEndDate && !(addForm.endDate > addForm.date)) {
+                setTimeConflict('Дуусах огноо эхлэх огнооноос хойш байх ёстой.');
+                return;
+            }
+            if (bookingDuration <= 0) {
                 setTimeConflict('Эхлэх ба дуусах цаг ижил байж болохгүй.');
                 return;
             }
-            if (newDuration > MAX_DURATION_MIN) {
-                setTimeConflict(`Нэг захиалга ${MAX_DURATION_MIN / 60} цагаас урт байж болохгүй.`);
-                return;
-            }
-            const dateKey = addForm.date;
-            // Өмнөх өдрөөс шөнө дамжсан захиалга энэ өдрийн эхний цагуудтай
-            // давхцаж болзошгүй тул хамт шалгана
-            const dayBookings = [
-                ...(bookingsByDateKey[shiftDateKey(dateKey, -1)] || []),
-                ...(bookingsByDateKey[dateKey] || []),
-            ];
-            const newSpan = toSpan(dateKey, newStart, newEnd);
-            const studioId = String(addForm.serviceId);
-            const conflicts = dayBookings.filter(b => {
-                if (modalMode === 'edit' && b.id === editBookingId) return false;
-                const bItem = b._item;
-                if (!bItem || b._type !== 'studio') return false;
-                if (String(bItem.studioId ?? bItem.studio?.id) !== studioId) return false;
-                const bs = bItem.startTime?.slice(0, 5);
-                const be = bItem.endTime?.slice(0, 5);
-                if (!bs || !be || !bItem.bookingDate) return false;
-                // Абсолют минутаар харьцуулна — шөнө дамнасан үед ч зөв ажиллана
-                const exSpan = toSpan(bItem.bookingDate, bs, be);
-                return newSpan.start < exSpan.end && newSpan.end > exSpan.start;
-            });
-            if (conflicts.length > 0) {
-                const c = conflicts[0];
-                const bs = c._item.startTime.slice(0, 5);
-                const be = c._item.endTime.slice(0, 5);
-                const suffix = isOvernight(bs, be) ? ' (+1 өдөр)' : '';
-                setTimeConflict(`Цаг давхцалдаа: ${bs}–${be}${suffix} цагт #${c.id} захиалга буй байна.`);
+            if (!hasEndDate && bookingDuration > MAX_DURATION_MIN) {
+                setTimeConflict(`Нэг өдрийн захиалга ${MAX_DURATION_MIN / 60} цагаас урт байж болохгүй.`);
                 return;
             }
         }
@@ -403,7 +390,8 @@ export default function BookingsPage() {
                     setIsAddModalOpen(false);
                 } else {
                     const err = await res.json();
-                    toast.error(`Алдаа гарлаа: ${err.message || 'Unknown error'}`);
+                    if (res.status === 409) setTimeConflict(err.message);
+                    else toast.error(`Алдаа гарлаа: ${err.message || 'Unknown error'}`);
                 }
             } catch (error) {
                 console.error(error);
@@ -431,7 +419,8 @@ export default function BookingsPage() {
                 setIsAddModalOpen(false);
             } else {
                 const err = await res.json();
-                toast.error(`Алдаа гарлаа: ${err.message || 'Unknown error'}`);
+                if (res.status === 409) setTimeConflict(err.message);
+                else toast.error(`Алдаа гарлаа: ${err.message || 'Unknown error'}`);
             }
         } catch (error) {
             console.error(error);
@@ -490,6 +479,7 @@ export default function BookingsPage() {
             phone: b.user?.phone || '',
             email: b.user?.email || '',
             date: item.bookingDate || new Date().toISOString().split('T')[0],
+            endDate: item.bookingEndDate || '',
             startTime: item.startTime ? toClock(item.startTime) : '10:00',
             endTime: item.endTime ? toClock(item.endTime) : '12:00',
             serviceType: sType,
@@ -501,6 +491,8 @@ export default function BookingsPage() {
         });
         
         setModalMode('edit');
+        setEditingStudioRange(Boolean(item.bookingEndDate));
+        setTimeConflict(null);
         setEditBookingId(b.id);
         setIsAddModalOpen(true);
         setSelectedBooking(null);
@@ -582,13 +574,23 @@ export default function BookingsPage() {
     // Bookings indexed by "YYYY-MM-DD" for efficient lookup
     const bookingsByDateKey = useMemo(() => {
         const map: Record<string, any[]> = {};
+        const firstDay = calendarDateKey(new Date(calYear, calMonth, 1));
+        const lastDay = calendarDateKey(new Date(calYear, calMonth + 1, 0));
+        let from = firstDay;
+        let through = lastDay;
+        if (calendarMode === 'week' && selectedWeekStart) {
+            from = calendarDateKey(selectedWeekStart);
+            through = shiftDateKey(from, 6);
+        } else if (calendarMode === 'day' && selectedDay) {
+            from = through = calendarDateKey(selectedDay);
+        }
         for (const b of filteredBookings) {
             const type = detectBookingType(b);
             const items: any[] = b.items || [];
             if (items.length === 0) {
                 const d = new Date(b.createdAt);
                 // Use zero-padded key to match getBookingsForDate
-                const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                const key = calendarDateKey(d);
                 map[key] = map[key] || [];
                 map[key].push({ ...b, _type: type });
                 continue;
@@ -602,19 +604,32 @@ export default function BookingsPage() {
                     key = rawDate.slice(0, 10);
                 } else {
                     const d = new Date(b.createdAt);
-                    key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                    key = calendarDateKey(d);
+                }
+                if (item.bookingEndDate) {
+                    const first = key < from ? from : key;
+                    const last = item.bookingEndDate < through ? item.bookingEndDate : through;
+                    for (let day = first; day <= last; day = shiftDateKey(day, 1)) {
+                        const startTime = day === key ? item.startTime : '00:00:00';
+                        const endTime = day === item.bookingEndDate ? item.endTime : '24:00:00';
+                        if (toMinutes(endTime) <= toMinutes(startTime)) continue;
+                        map[day] ??= [];
+                        map[day].push({ ...b, _type: type, _item: { ...item, startTime, endTime } });
+                        if (day === last) break;
+                    }
+                    continue;
                 }
                 map[key] = map[key] || [];
                 map[key].push({ ...b, _type: type, _item: item });
             }
         }
         return map;
-    }, [filteredBookings]);
+    }, [filteredBookings, calYear, calMonth, calendarMode, selectedWeekStart, selectedDay]);
 
     // Helper to get bookings for a specific date
     const getBookingsForDate = useCallback((date: Date) => {
         // Build zero-padded key matching the map above
-        const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+        const key = calendarDateKey(date);
         const found = bookingsByDateKey[key] || [];
         // deduplicate by booking id
         return found.filter((b, idx, arr) => arr.findIndex(x => x.id === b.id) === idx);
@@ -642,7 +657,9 @@ export default function BookingsPage() {
                 const startHour = parseTimeStrHour(item.startTime);
                 // Шөнө дамнасан үед (ж: 20:00–02:00) цагийг 24-ийн модулиар эргүүлнэ,
                 // эс тэгвээс давталт огт ажиллахгүй бөгөөд захиалга календараас алга болно
-                const spanHours = item.endTime
+                const spanHours = item.bookingEndDate
+                    ? Math.ceil(toMinutes(item.endTime) / 60) - startHour
+                    : item.endTime
                     ? Math.max(1, Math.ceil(durationMinutes(item.startTime, item.endTime) / 60))
                     : 1;
                 for (let i = 0; i < spanHours; i++) {
@@ -776,13 +793,15 @@ export default function BookingsPage() {
                     <button
                         onClick={() => {
                             setModalMode('add');
+                            setEditingStudioRange(false);
+                            setTimeConflict(null);
                             setCustomerQuery('');
                             setCustomerResults([]);
                             setAddForm({
                                 userId: null,
                                 name: '', phone: '', email: '',
                                 date: shortDate(new Date()) ? new Date().toISOString().split('T')[0] : '',
-                                startTime: '10:00', endTime: '12:00',
+                                endDate: '', startTime: '10:00', endTime: '12:00',
                                 serviceType: 'STUDIO', serviceId: '',
                                 totalAmount: 100000, status: 'CONFIRMED', paymentStatus: 'PAID', notes: ''
                             });
@@ -899,7 +918,7 @@ export default function BookingsPage() {
                                                         </span>
                                                     </td>
                                                     <td className="px-6 py-4 font-medium">{Number(booking.totalAmount).toLocaleString()} ₮</td>
-                                                    <td className="px-6 py-4 text-muted-foreground">{new Date(booking.createdAt).toLocaleString('mn-MN')}</td>
+                                                    <td className="px-6 py-4 text-muted-foreground">{studioRangeLabel(booking.items?.[0]) || new Date(booking.createdAt).toLocaleString('mn-MN')}</td>
                                                     <td className="px-6 py-4">
                                                         <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${booking.paymentStatus === 'PAID' ? 'bg-green-500/10 text-green-500' : booking.paymentStatus === 'REFUNDED' ? 'bg-gray-500/10 text-gray-400' : 'bg-yellow-500/10 text-yellow-500'}`}>
                                                             {booking.paymentStatus === 'PAID' ? 'Төлөгдсөн' : booking.paymentStatus === 'REFUNDED' ? 'Буцаагдсан' : 'Хүлээгдэж буй'}
@@ -1110,7 +1129,7 @@ export default function BookingsPage() {
                                                         const item = b._item;
                                                         // startTime/endTime are "HH:MM:SS" strings
                                                         const startStr = toClock(item?.startTime);
-                                                        const endStr = toClock(item?.endTime);
+                                                        const endStr = item?.bookingEndDate ? item.endTime.slice(0, 5) : toClock(item?.endTime);
                                                         return (
                                                             <button
                                                                 key={idx}
@@ -1181,14 +1200,14 @@ export default function BookingsPage() {
                                         {getBookingTitle(selectedBooking)}
                                     </h2>
                                     <div className="text-[13px] text-gray-300 tracking-wide mt-1.5">
-                                        {selectedBooking.items?.[0]?.bookingDate
+                                        {studioRangeLabel(selectedBooking.items?.[0]) || (selectedBooking.items?.[0]?.bookingDate
                                             ? (() => {
                                                 const d = new Date(selectedBooking.items[0].bookingDate + 'T00:00:00');
                                                 const days = ['Ням', 'Даваа', 'Мягмар', 'Лхагва', 'Пүрэв', 'Баасан', 'Бямба'];
                                                 return `${d.getMonth() + 1}-р сарын ${d.getDate()}, ${days[d.getDay()]} гараг`;
                                               })()
-                                            : ''}
-                                        {selectedBooking.items?.[0]?.startTime && (
+                                            : '')}
+                                        {selectedBooking.items?.[0]?.startTime && !selectedBooking.items[0].bookingEndDate && (
                                             <span>
                                                 {' '}•{' '}
                                                 {formatTimeRange(selectedBooking.items[0].startTime, selectedBooking.items[0].endTime)}
@@ -1400,7 +1419,8 @@ export default function BookingsPage() {
                                                 className="w-full bg-black/20 border border-white/5 rounded-md px-3 py-2 text-sm text-white focus:outline-none focus:border-primary transition-colors"
                                                 value={addForm.serviceType}
                                                 onChange={e => {
-                                                    setAddForm(f => ({ ...f, serviceType: e.target.value, serviceId: '' }));
+                                                    setAddForm(f => ({ ...f, serviceType: e.target.value, serviceId: '', endDate: '' }));
+                                                    setTimeConflict(null);
                                                     fetchServiceOptions(e.target.value);
                                                 }}
                                             >
@@ -1430,7 +1450,7 @@ export default function BookingsPage() {
                                     </div>
                                     <div className="grid grid-cols-3 gap-3">
                                         <div>
-                                            <label className="text-xs text-gray-500 mb-1 block">Огноо</label>
+                                            <label className="text-xs text-gray-500 mb-1 block">{canSetEndDate ? 'Эхлэх огноо' : 'Огноо'}</label>
                                             <input required type="date" className="w-full bg-black/20 border border-white/5 rounded-md px-3 py-2 text-sm text-white focus:outline-none focus:border-primary transition-colors [color-scheme:dark]" value={addForm.date} onChange={e => { setAddForm({ ...addForm, date: e.target.value }); setTimeConflict(null); }} />
                                         </div>
                                         <div>
@@ -1442,7 +1462,7 @@ export default function BookingsPage() {
                                                 onChange={e => { setAddForm(f => ({ ...f, startTime: e.target.value })); setTimeConflict(null); }}
                                             >
                                                 <option value="">— : —</option>
-                                                {TIME_SLOTS.filter(t => !adminBookedSlots.includes(t)).map(t => <option key={t} value={t}>{t}</option>)}
+                                                {TIME_SLOTS.filter(t => (modalMode === 'edit' && addForm.serviceType === 'STUDIO') || !adminBookedSlots.includes(t)).map(t => <option key={t} value={t}>{t}</option>)}
                                             </select>
                                         </div>
                                         <div>
@@ -1460,10 +1480,22 @@ export default function BookingsPage() {
                                             </select>
                                         </div>
                                     </div>
-                                    {addForm.startTime && addForm.endTime && durationMinutes(addForm.startTime, addForm.endTime) > 0 && (
+                                    {canSetEndDate && (
+                                        <label className="block text-xs text-gray-500">
+                                            Дуусах огноо (олон өдрийн захиалгад)
+                                            <input
+                                                type="date"
+                                                min={addForm.date ? shiftDateKey(addForm.date, 1) : undefined}
+                                                value={addForm.endDate}
+                                                onChange={e => { setAddForm(f => ({ ...f, endDate: e.target.value })); setTimeConflict(null); }}
+                                                className="mt-1 w-full bg-black/20 border border-white/5 rounded-md px-3 py-2 text-sm text-white [color-scheme:dark]"
+                                            />
+                                        </label>
+                                    )}
+                                    {bookingDuration > 0 && (
                                         <p className="text-xs text-gray-500 mt-1">
-                                            Нийт хугацаа: <span className="text-white font-medium">{durationMinutes(addForm.startTime, addForm.endTime) / 60} цаг</span>
-                                            {isOvernight(addForm.startTime, addForm.endTime) && <span className="text-amber-400/80"> · шөнө дамнасан (+1 өдөр)</span>}
+                                            Нийт хугацаа: <span className="text-white font-medium">{(bookingDuration / 60).toLocaleString('mn-MN', { maximumFractionDigits: 2 })} цаг</span>
+                                            {!hasEndDate && isOvernight(addForm.startTime, addForm.endTime) && <span className="text-amber-400/80"> · шөнө дамнасан (+1 өдөр)</span>}
                                         </p>
                                     )}
                                     {timeConflict && (

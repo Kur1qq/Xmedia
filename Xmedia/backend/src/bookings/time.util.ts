@@ -47,3 +47,16 @@ export function shiftDate(dateKey: string, days: number): string {
     d.setUTCDate(d.getUTCDate() + days);
     return d.toISOString().slice(0, 10);
 }
+
+export function bookingSpan(date: string, startTime: string, endTime: string, endDate?: string | null) {
+    const startDay = Date.parse(`${date}T00:00:00Z`) / 60000;
+    const start = startDay + toMinutes(startTime);
+    const end = endDate
+        ? Date.parse(`${endDate}T00:00:00Z`) / 60000 + toMinutes(endTime)
+        : start + durationMinutes(startTime, endTime);
+    return { start, end };
+}
+
+export function overlaps(a: { start: number; end: number }, b: { start: number; end: number }) {
+    return a.start < a.end && b.start < b.end && a.start < b.end && b.start < a.end;
+}
